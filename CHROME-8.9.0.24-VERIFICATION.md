@@ -6,7 +6,7 @@
 
 ## Verification
 
-- Node suite: **472 passed, 0 failed** (`node --test --test-reporter=dot tests/*.test.js`).
+- Node suite: **488 passed, 0 failed** (`node --test tests/*.test.js`).
 - DEV loader check and all **20 architecture boundaries** passed.
 - Updater suite: **38 run, 1 skipped, 0 failed**.
 - Packaged headless Chromium 151.0.7922.34, owned scratch profile, synthetic pages/network only:
