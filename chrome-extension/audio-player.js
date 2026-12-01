@@ -470,6 +470,10 @@ function createSidebarHistoryOwner(changed) {
             const reply = await sendRequest(request);
             if (current !== epoch || beforeEdits !== editVersion || localEdits || composing || stopped) return;
             if (reply?.ok && reply.runtime) {
+                // The old projection belongs to the previous runtime document.
+                // Do not accept clicks with stale element keys while the new
+                // runtime is binding and its first snapshot has not arrived.
+                host.inert = true; host.setAttribute('inert', '');
                 await startRuntime(reply.runtime);
                 if (current === epoch && !stopped) setTimeout(() => void run(false), 50);
                 return;
@@ -673,7 +677,7 @@ if (location.pathname === '/offscreen.html' && location.hash === '#runtime') {
         window.confirm = text => parent.confirm(String(text));
         const port = chrome.runtime.connect({ name: 'memchat-native-runtime' });
         const listeners = new Set(), pending = new Map();
-        let sequence = 0, closed = false;
+        let sequence = 0, closed = false, settingsEpoch = null;
         const workerSender = Object.freeze({ id: chrome.runtime.id, url: chrome.runtime.getURL('worker.js') });
         function dispatch(message, respond) {
             let answered = false, async = false;
@@ -684,7 +688,7 @@ if (location.pathname === '/offscreen.html' && location.hash === '#runtime') {
         const ready = new Promise((resolve, reject) => {
             const timer = setTimeout(() => { reject(Error('Runtime binding timed out')); port.disconnect(); }, 15000);
             port.onMessage.addListener(packet => {
-                if (packet.ready === true) { clearTimeout(timer); resolve(); return; }
+                if (packet.ready === true) { settingsEpoch = packet.settingsEpoch; clearTimeout(timer); resolve(); return; }
                 if (Number.isSafeInteger(packet.id)) {
                     const entry = pending.get(packet.id);
                     if (entry) { pending.delete(packet.id); clearTimeout(entry.timer); entry.resolve(packet.reply); }
@@ -702,6 +706,10 @@ if (location.pathname === '/offscreen.html' && location.hash === '#runtime') {
         function sendMessage(message, callback) {
             const work = new Promise((resolve, reject) => {
                 if (closed) { reject(Error('Runtime disconnected')); return; }
+                if (message?.type === 'memchat:settings-set') {
+                    if (typeof settingsEpoch !== 'string' || !settingsEpoch) { reject(Error('Settings session unavailable')); return; }
+                    message = { ...message, epoch: settingsEpoch };
+                }
                 const id = ++sequence;
                 // HTTP and notifier polling can legitimately exceed 35 seconds:
                 // the worker owns per-attempt timeout, Retry-After and abort.
