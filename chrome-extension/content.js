@@ -1,7 +1,7 @@
 (async () => {
 'use strict';
 const chrome = globalThis.__memchatNativeChrome || globalThis.chrome;
-const MEMCHAT_EXTENSION_RELEASE = "2026-12-28 · beta";
+const MEMCHAT_EXTENSION_RELEASE = "e8fec87d857f · beta";
 /* module: extension/storage-schema.js */
 // Bundled into worker and isolated content; never exposed in the page world.
 const MEMCHAT_STORAGE_KEYS = new Set([
