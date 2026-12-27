@@ -4,9 +4,13 @@ if (location.pathname === '/offscreen.html' && location.hash === '#sidebar') {
 function createSidebarHistoryOwner(changed) {
     const modes = new Set(['checkHatiko', 'checkHatikoBonuses', 'calculator', 'calculator_reverse', 'calculator_discount', 'calculator_simple']);
     const entries = new Map(), epochs = Object.create(null), seen = new Set();
-    let port, ready, connecting, version = 0;
-    const notify = () => { version++; changed(); };
-    function clear(action) { entries.delete(action); epochs[action] = (epochs[action] || 0) + 1; notify(); }
+    let port, ready, connecting;
+    const versions = new Map();
+    function notify(action) {
+        versions.set(action, (versions.get(action) || 0) + 1);
+        changed(action);
+    }
+    function clear(action) { entries.delete(action); epochs[action] = (epochs[action] || 0) + 1; notify(action); }
     function receive(event) {
         if (!event || typeof event.id !== 'string' || !modes.has(event.action) || !Number.isSafeInteger(event.epoch)) return;
         if (seen.has(event.id)) return;
@@ -20,10 +24,10 @@ function createSidebarHistoryOwner(changed) {
         const history = entries.get(event.action) || [];
         history.push({ ...entry, id: event.id });
         if (history.length > 100) history.splice(0, history.length - 100);
-        entries.set(event.action, history); notify();
+        entries.set(event.action, history); notify(event.action);
     }
     return Object.freeze({
-        get version() { return version; },
+        version(action) { return versions.get(action) || 0; },
         get epochs() { return { ...epochs }; },
         entries(action) { return (entries.get(action) || []).map(entry => ({ ...entry })); },
         clear,
@@ -33,7 +37,7 @@ function createSidebarHistoryOwner(changed) {
             const query = history[index].query;
             history.splice(index, 1);
             if (index > 0 && history[index - 1]?.sender === 'user' && history[index - 1].message === query) history.splice(index - 1, 1);
-            notify();
+            notify(action);
         },
         connect(windowId) {
             if (ready) return Promise.resolve();
@@ -93,122 +97,132 @@ function createSidebarHistoryOwner(changed) {
     // The chat log is this panel document's own memory: one owner per panel,
     // fed by append/clear operations over a private panel-bound port. The hidden
     // page log is never copied in, so a site-side rewrite cannot forge a message.
-    const chat = createSidebarHistoryOwner(() => renderHistory());
     let chatMode = null, retryBehavior = 'append';
-    let historyLog = null, historyVersion = '';
+    const chat = createSidebarHistoryOwner(action => {
+        if (action === chatMode) renderHistory();
+    });
+    let historyLog = null, historyVersion = '', revealPending = false;
+    let cancelFollow = null;
+
+    function createBubble(entry) {
+        const bubble = document.createElement('div');
+        bubble.className = 'mc-msg mc-msg-' + entry.sender;
+        if (entry.sender === 'system') {
+            bubble.textContent = entry.emoji + ' ' + entry.message;
+            return bubble;
+        }
+        const meta = document.createElement('div');
+        meta.className = 'mc-msg-meta';
+        meta.textContent = entry.emoji + ' ' + entry.timestamp;
+        const body = document.createElement('div');
+        body.className = 'mc-msg-body';
+        body.textContent = entry.message;
+        bubble.append(meta, body);
+        if (entry.sender !== 'bot') return bubble;
+
+        const actions = document.createElement('div');
+        actions.className = 'mc-msg-actions';
+        const copy = document.createElement('button');
+        copy.type = 'button';
+        copy.className = 'mc-copy-btn';
+        copy.textContent = '📋';
+        copy.dataset.sidebarChat = 'copy';
+        copy.addEventListener('click', () => {
+            void navigator.clipboard.writeText(entry.message).catch(() => {
+                status.textContent = 'Не удалось скопировать. Используйте Ctrl+C.';
+            });
+        });
+        actions.appendChild(copy);
+        if (entry.query) {
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'mc-retry-btn';
+            retry.textContent = '🔁';
+            retry.dataset.sidebarChat = 'retry';
+            retry.addEventListener('click', () => {
+                const input = host.querySelector('#priceCheckInput');
+                if (!input?.dataset.mcKey || host.inert) return;
+                if (retryBehavior === 'replace') chat.replace(chatMode, entry.id);
+                input.value = entry.query;
+                send(input, 'input');
+                send(input, 'enter');
+            });
+            actions.appendChild(retry);
+        }
+        bubble.appendChild(actions);
+        return bubble;
+    }
+
+    function resetHistoryView() {
+        cancelFollow?.();
+        historyLog = null;
+        historyVersion = '';
+        revealPending = false;
+    }
+
     function renderHistory() {
         const log = host.querySelector('#mcChatLog');
-        if (!log) return;
-        const version = chatMode + ':' + chat.version;
-        // reconcile() removes attributes it did not allow, so the fingerprint
-        // lives here instead of on the node; comparing the element also covers a
-        // recreated log after a mode or binding change.
-        const stale = historyLog !== log || historyVersion !== version;
-        // A log behind the schedule/hacker tab has no layout, so nothing can reveal
-        // its bottom; its first visible render follows again even when the history
-        // itself did not change.
-        const shownAgain = hiddenLogs.delete(log) && !isHidden(log);
-        if (!stale && !shownAgain) return;
-        if (stale) { historyLog = log; historyVersion = version; }
-        const bubbles = [];
-        for (const entry of chat.entries(chatMode)) {
-            const bubble = document.createElement('div'); bubble.className = 'mc-msg mc-msg-' + entry.sender;
-            if (entry.sender === 'system') bubble.textContent = entry.emoji + ' ' + entry.message;
-            else {
-                const meta = document.createElement('div'); meta.className = 'mc-msg-meta'; meta.textContent = entry.emoji + ' ' + entry.timestamp; bubble.appendChild(meta);
-                const body = document.createElement('div'); body.className = 'mc-msg-body'; body.textContent = entry.message; bubble.appendChild(body);
-                if (entry.sender === 'bot') {
-                    const actions = document.createElement('div'); actions.className = 'mc-msg-actions';
-                    const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'mc-copy-btn'; copy.textContent = '📋'; copy.dataset.sidebarChat = 'copy';
-                    copy.addEventListener('click', () => { void navigator.clipboard.writeText(entry.message).catch(() => { status.textContent = 'Не удалось скопировать. Используйте Ctrl+C.'; }); });
-                    actions.appendChild(copy);
-                    if (entry.query) {
-                        const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'mc-retry-btn'; retry.textContent = '🔁'; retry.dataset.sidebarChat = 'retry';
-                        retry.addEventListener('click', () => {
-                            const input = host.querySelector('#priceCheckInput'); if (!input || !input.dataset.mcKey || host.inert) return;
-                            if (retryBehavior === 'replace') chat.replace(chatMode, entry.id);
-                            input.value = entry.query;
-                            send(input, 'input'); send(input, 'enter');
-                        }); actions.appendChild(retry);
-                    }
-                    bubble.appendChild(actions);
-                }
-            }
-            bubbles.push(bubble);
+        if (!log) return resetHistoryView();
+        const version = chatMode + ':' + chat.version(chatMode);
+        if (historyLog !== log || historyVersion !== version) {
+            cancelFollow?.();
+            log.replaceChildren(...chat.entries(chatMode).map(createBubble));
+            historyLog = log;
+            historyVersion = version;
+            revealPending = true;
         }
-        if (stale) log.replaceChildren(...bubbles);
-        // The same bounded follow-up the mirrored log used: a cold panel clips the
-        // first write to zero height, and a log behind the schedule tab has no
-        // layout to reveal, so it waits for its first visible render instead.
-        if (isHidden(log)) hiddenLogs.add(log);
-        else { log.scrollTop = log.scrollHeight; pendingLogs.set(log, { top: log.scrollTop }); }
-        scheduleBottomFollow();
+        // A hidden tab can receive multiple snapshots before it has layout again.
+        if (!revealPending || !hasLayout(log)) return;
+        revealPending = false;
+        followBottom(log);
     }
-    if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
-        document.documentElement.style.setProperty('--sidebar-top', document.getElementById('sidebarContext').getBoundingClientRect().bottom + 'px');
-    }).observe(document.getElementById('sidebarContext'));
+
+    function hasLayout(log) {
+        return log.clientHeight !== 0 || log.scrollHeight !== 0;
+    }
+
+    // One active log per panel. Follow late CSS/font layout for a bounded time,
+    // but release the log immediately on manual scroll, replacement or unload.
+    function followBottom(log) {
+        log.scrollTop = log.scrollHeight;
+        let top = log.scrollTop;
+        function onScroll() {
+            if (log.scrollTop < top) cancel();
+        }
+        function follow() {
+            if (!log.isConnected) return cancel();
+            if (!hasLayout(log)) {
+                revealPending = true;
+                return cancel();
+            }
+            if (log.scrollTop < top) return cancel();
+            if (log.scrollHeight - log.clientHeight - log.scrollTop >= 2) {
+                log.scrollTop = log.scrollHeight;
+                top = log.scrollTop;
+            }
+        }
+        function cancel() {
+            log.removeEventListener('scroll', onScroll);
+            if (useFrame) cancelAnimationFrame(frame);
+            else clearTimeout(frame);
+            clearTimeout(early);
+            clearTimeout(last);
+            cancelFollow = null;
+        }
+        const useFrame = typeof requestAnimationFrame === 'function';
+        const frame = useFrame ? requestAnimationFrame(follow) : setTimeout(follow, 16);
+        const early = setTimeout(follow, 120);
+        const last = setTimeout(() => { follow(); cancel(); }, 400);
+        log.addEventListener('scroll', onScroll);
+        cancelFollow = cancel;
+    }
+
     document.getElementById('sidebarVersion').textContent = chrome.runtime.getManifest?.().version_name || '';
     const css = document.createElement('style');
     document.head.prepend(css); // Native layout overrides are intentionally last.
     const tags = new Set('div span p br hr b strong i em small pre code ul ol li table thead tbody tr td th button input textarea select option optgroup label a details summary h1 h2 h3 h4 section header footer main nav fieldset legend'.split(' '));
     const attrs = new Set('id class title role hidden type placeholder min max step multiple rows cols size for open aria-label aria-live aria-pressed aria-selected data-tab data-tip data-state data-connection href'.split(' '));
     const runtimes = new Map();
-    // One entry per rendered chat log node: the first render and every content
-    // change must reveal the newest message, while an unchanged poll must not
-    // override a manual scroll position.
-    const scrolledLogs = new WeakSet();
-    // Logs last seen without any layout (a hidden schedule/hacker tab). No
-    // follow-up can ever reveal their bottom, so they are skipped until the
-    // first poll that renders them visibly again.
-    const hiddenLogs = new WeakSet();
-    // A cold document has no layout when the log is first filled: scrollHeight is
-    // 0 and the assignment is clipped. Keep such logs here until a later frame
-    // (after CSS/fonts/layout) actually reaches the bottom.
-    const pendingLogs = new Map();
-    let followScheduled = false;
-    const followHandles = [];
-    // Zero height on both axes means no layout at all (the log or an ancestor is
-    // display:none). It is not a cold render: that only clips scrollHeight while
-    // clientHeight still reports the visible viewport. A detached node has no
-    // geometry either but is a fresh render, so only a connected node counts.
-    function isHidden(node) {
-        return node.isConnected && node.clientHeight === 0 && node.scrollHeight === 0;
-    }
-    function atBottom(node) {
-        if (node.scrollHeight === 0 && node.childNodes.length > 0) return false;
-        return node.scrollHeight - node.clientHeight - node.scrollTop < 2;
-    }
-    function followPendingLogs(final) {
-        for (const [node, entry] of pendingLogs) {
-            if (!node.isConnected) { pendingLogs.delete(node); continue; }
-            if (isHidden(node)) { pendingLogs.delete(node); hiddenLogs.add(node); continue; }
-            // The user scrolled away from the position we last applied: stop.
-            if (node.scrollTop < entry.top) { pendingLogs.delete(node); continue; }
-            if (atBottom(node)) { if (final) pendingLogs.delete(node); continue; }
-            node.scrollTop = node.scrollHeight;
-            entry.top = node.scrollTop;
-            // Late layout can grow the log after the first passes: only the last
-            // bounded check retires the node, and it never reassigns once at rest.
-            if (final && atBottom(node)) pendingLogs.delete(node);
-        }
-    }
-    function scheduleBottomFollow() {
-        for (const node of pendingLogs.keys()) if (isHidden(node)) { pendingLogs.delete(node); hiddenLogs.add(node); }
-        if (followScheduled || stopped || pendingLogs.size === 0) return;
-        followScheduled = true;
-        let remaining = 3;
-        const fire = final => {
-            if (!stopped) followPendingLogs(final);
-            if (--remaining === 0) { followScheduled = false; followHandles.length = 0; }
-        };
-        // First frame after layout, then two bounded retries for late CSS/fonts.
-        if (typeof requestAnimationFrame === 'function') {
-            const id = requestAnimationFrame(() => fire(false));
-            followHandles.push({ raf: id });
-        } else followHandles.push({ timer: setTimeout(() => fire(false), 16) });
-        followHandles.push({ timer: setTimeout(() => fire(false), 120) });
-        followHandles.push({ timer: setTimeout(() => fire(true), 400) });
-    }
     async function startRuntime(runtime) {
         const existing = runtimes.get(runtime.origin);
         if (existing?.starting) return existing.starting;
@@ -239,7 +253,7 @@ function createSidebarHistoryOwner(changed) {
     // part of that guard rather than owning a distinct invariant.
     let windowId, tabId = null, documentToken = null, epoch = 0, localEdits = 0, editVersion = 0;
     let chain = Promise.resolve(), polling = false, composing = false, stopped = false, retryAfter = 0, loading = 0;
-    let boundActive = true, boundHost = '', boundNative = false;
+    let boundActive = true, boundHost = '', boundNative = false, historyError = '';
     // ETag of the last inert view the panel rendered. Sent on snapshot polls so
     // an unchanged projection is answered with a ~60-byte reply, not 25 KB.
     let knownHash = null;
@@ -290,8 +304,32 @@ function createSidebarHistoryOwner(changed) {
     }
     function renderStatus() {
         if (!boundHost) return;
-        status.textContent = boundHost + (boundNative ? ' · без рабочей страницы' : '')
+        const text = historyError || boundHost + (boundNative ? ' · без рабочей страницы' : '')
             + (boundActive ? '' : ' · неактивна');
+        if (status.textContent !== text) status.textContent = text;
+    }
+    function clearProjection() {
+        resetHistoryView();
+        pendingValues.clear();
+        pendingEdits.clear();
+        clearConflate();
+        host.replaceChildren();
+        connections.replaceChildren();
+        knownHash = null;
+        etagState = null;
+        historyError = '';
+    }
+    function resetBinding() {
+        clearProjection();
+        tabId = null;
+        documentToken = null;
+        delete host.dataset.tabId;
+        host.inert = true;
+        host.setAttribute('inert', '');
+        boundHost = '';
+        boundNative = false;
+        boundActive = true;
+        status.removeAttribute('title');
     }
     function fail(reason, detail) {
         debugRecord('error', 'sidebar', 'fail', { reason, tabId, documentToken: !!documentToken, host: boundHost, inert: true });
@@ -299,10 +337,9 @@ function createSidebarHistoryOwner(changed) {
         // glitch keeps the regular 300/1500 cadence.
         if (reason === 'failed' || reason === 'too-large') failureDelay = failureDelay ? Math.min(failureDelay * 2, 5000) : 300;
         if (BLOCKING.has(reason)) {
-            tabId = null; documentToken = null; delete host.dataset.tabId; host.inert = true;
-            pendingLogs.clear(); pendingValues.clear(); pendingEdits.clear(); clearConflate(); knownHash = null; etagState = null;
-            host.setAttribute('inert', ''); host.replaceChildren(); connections.replaceChildren(); css.textContent = '';
-            boundHost = ''; boundNative = false; retryAfter = Date.now() + 1000;
+            resetBinding();
+            css.textContent = '';
+            retryAfter = Date.now() + 1000;
             status.dataset.state = 'error'; status.textContent = errors[reason] || 'Memchat недоступен. Нажмите ↻ или перезагрузите рабочую вкладку.';
             return;
         }
@@ -351,7 +388,7 @@ function createSidebarHistoryOwner(changed) {
                 if (spec.tag === 'input' && !['text','number','checkbox','radio','range','password','search','tel','email','url','color','date','time'].includes(allowed.type || 'text')) allowed.type = 'text';
                 for (const attr of [...node.attributes]) if (attr.name !== 'data-mc-key' && !(attr.name in allowed)) node.removeAttribute(attr.name);
                 for (const [key, value] of Object.entries(allowed)) if (node.getAttribute(key) !== value) node.setAttribute(key, value);
-                node.dataset.mcKey = spec.key;
+                if (node.dataset.mcKey !== spec.key) node.dataset.mcKey = spec.key;
                 if (allowed['data-tip'] && !allowed.title) node.title = allowed['data-tip'];
                 // The chat log is rendered from this panel's own history: only its
                 // container is reconciled, never its contents, so the page cannot
@@ -395,10 +432,11 @@ function createSidebarHistoryOwner(changed) {
         const previousHash = knownHash;
         if (tabId !== reply.tabId || documentToken !== reply.view.documentToken) {
             debugRecord('warn', 'sidebar', 'rebind-view', { from: tabId, to: reply.tabId });
-            pendingLogs.clear(); pendingValues.clear(); pendingEdits.clear(); clearConflate(); host.replaceChildren();
+            clearProjection();
         }
         tabId = reply.tabId; documentToken = reply.view.documentToken; host.dataset.tabId = String(tabId);
         boundHost = reply.host; boundNative = reply.native === true;
+        historyError = reply.view.historyError || '';
         status.dataset.state = ''; status.removeAttribute('title');
         renderStatus();
         // The panel names the mode it renders; the page only hydrates it. A page
@@ -419,13 +457,13 @@ function createSidebarHistoryOwner(changed) {
             return null;
         }
         try {
-            css.textContent = safeCss(reply.view.css);
+            const stylesheet = safeCss(reply.view.css);
+            if (css.textContent !== stylesheet) css.textContent = stylesheet;
             const connection = findConnection(reply.view.nodes);
             reconcile(connections, connection ? [connection] : []);
             // Keyed reconciliation retains focus, selection, IME state, scroll and native undo.
             reconcile(host, reply.view.nodes);
             renderHistory();
-            if (reply.view.historyError) status.textContent = reply.view.historyError;
         } catch (error) {
             host.inert = true; host.setAttribute('inert', '');
             etagOutcome('drop', { from: previousHash, reason: 'render' });
@@ -434,7 +472,6 @@ function createSidebarHistoryOwner(changed) {
         knownHash = typeof reply.view.hash === 'string' ? reply.view.hash : null;
         etagOutcome('miss', { from: previousHash, to: knownHash });
         host.inert = false; host.removeAttribute('inert');
-        scheduleBottomFollow();
     }
     async function sendRequest(message) {
         let timer;
@@ -452,7 +489,12 @@ function createSidebarHistoryOwner(changed) {
         loading++;
         const beforeEdits = editVersion;
         const current = reset ? ++epoch : epoch;
-        if (reset) { tabId = null; documentToken = null; delete host.dataset.tabId; host.inert = true; host.setAttribute('inert', ''); pendingLogs.clear(); pendingValues.clear(); pendingEdits.clear(); clearConflate(); knownHash = null; etagState = null; host.replaceChildren(); connections.replaceChildren(); boundHost = ''; boundNative = false; boundActive = true; failureDelay = 0; status.dataset.state = ''; status.removeAttribute('title'); status.textContent = 'Подключаем рабочую вкладку…'; }
+        if (reset) {
+            resetBinding();
+            failureDelay = 0;
+            status.dataset.state = '';
+            status.textContent = 'Подключаем рабочую вкладку…';
+        }
         try {
             if (!Number.isInteger(windowId)) windowId = (await chrome.windows.getCurrent()).id;
             if (reset) debugRecord('info', 'sidebar', 'bind', { windowId });
@@ -581,12 +623,6 @@ function createSidebarHistoryOwner(changed) {
         flushEdits(request.key);
         enqueue(request);
     }
-    // scroll does not bubble: a manual scroll upward cancels the follow-up. Our
-    // own downward write also emits scroll, so compare with the last applied top.
-    host.addEventListener('scroll', event => {
-        const entry = pendingLogs.get(event.target);
-        if (entry && event.target.scrollTop < entry.top) pendingLogs.delete(event.target);
-    }, true);
     host.addEventListener('compositionstart', () => { composing = true; });
     host.addEventListener('compositionend', event => { composing = false; send(event.target, 'input'); });
     host.addEventListener('input', event => { if (!composing && !event.isComposing) send(event.target, 'input'); });
@@ -654,11 +690,7 @@ function createSidebarHistoryOwner(changed) {
     window.addEventListener('unload', () => {
         stopped = true; epoch++; clearInterval(timer); clearConflate(); pendingEdits.clear(); chat.dispose();
         panelDocument.removeEventListener('visibilitychange', visibilityChanged);
-        for (const handle of followHandles) {
-            if (handle.raf !== undefined) cancelAnimationFrame(handle.raf);
-            else clearTimeout(handle.timer);
-        }
-        followHandles.length = 0; followScheduled = false;
+        resetHistoryView();
         for (const [name, fn] of tabEvents) chrome.tabs[name]?.removeListener?.(fn);
     }, { once:true });
     void bind();
